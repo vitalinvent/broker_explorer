@@ -108,7 +108,7 @@ class KafkaConnector(BrokerConnector):
 
     def list_resources(self, config, secrets):
         try:
-            from kafka import KafkaConsumer, KafkaAdminClient
+            from kafka import KafkaConsumer, KafkaAdminClient, TopicPartition
         except ImportError:
             raise RuntimeError("Kafka adapter dependency missing. Install: pip install kafka-python")
         opts = self._client_options(config, secrets)
@@ -119,13 +119,27 @@ class KafkaConnector(BrokerConnector):
             for topic in topics:
                 parts = sorted(consumer.partitions_for_topic(topic) or [])
                 replication_factors = []
-                for part in parts:
+                out_of_sync = 0
+                topic_partitions = [TopicPartition(topic, part) for part in parts]
+                for tp in topic_partitions:
                     try:
-                        replicas = consumer._client.cluster.replicas_for_partition(__import__("kafka").TopicPartition(topic, part))
+                        replicas = consumer._client.cluster.replicas_for_partition(tp) or []
+                        isr = consumer._client.cluster.isr_for_partition(tp) or []
                         if replicas: replication_factors.append(len(replicas))
-                    except Exception: pass
-                details = {"partitions": parts, "partition_count": len(parts)}
+                        out_of_sync += max(0, len(replicas) - len(isr))
+                    except Exception:
+                        pass
+                details = {"partitions": parts, "partition_count": len(parts), "out_of_sync_replicas": out_of_sync}
                 if replication_factors: details["replication_factor"] = max(replication_factors)
+                # Approximate retained record count from broker offsets. This is metadata-only
+                # and runs once during the topic-list refresh, not on every tree repaint.
+                try:
+                    if topic_partitions:
+                        beginning = consumer.beginning_offsets(topic_partitions)
+                        ending = consumer.end_offsets(topic_partitions)
+                        details["message_count"] = sum(max(0, ending.get(tp, 0) - beginning.get(tp, 0)) for tp in topic_partitions)
+                except Exception:
+                    pass
                 out["Topics"].append(Resource(topic, "topic", details))
             try:
                 cluster = consumer._client.cluster

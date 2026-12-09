@@ -88,3 +88,9 @@ Individual broker client libraries are only needed for their corresponding adapt
 ## Limitations / safety notes
 
 This version uses a worker thread for network operations, but operations are currently one-shot rather than continuous tail subscriptions. Stop is therefore disabled. Local schema files are listed but not yet used to decode Avro/Protobuf payloads. Kafka ACLs/quotas and ksqlDB query execution are not implemented. Some SASL mechanisms (notably GSSAPI, OAuth bearer and AWS MSK IAM) require broker-specific authentication providers not bundled here. Kafka is an append-only log from the perspective of ordinary consumer APIs; selected individual records cannot be deleted through this app. RabbitMQ preview requeues retrieved messages. Redis `XDEL` and Kafka offset/config changes are destructive or operationally sensitive, so the app asks for confirmation before deletes/offset moves/config updates. Test changes against a non-production broker first.
+
+### 0.1.1 additions
+- 64×64 icon placeholder in About.
+- Conway's Game of Life Easter egg (random 64×64 board, click-to-toggle).
+- Detailed portable log at `logs/broker_explorer.log`, with redaction of common secret patterns and URL credentials.
+- Kafka topic tree metrics loaded once during topic metadata refresh: partitions, out-of-sync replicas, replication factor and an offset-span message-count estimate. Topic size is omitted when reliable size metadata is unavailable.

@@ -5,11 +5,13 @@ import json
 import re
 import sys
 import traceback
+import logging
+import random
 from pathlib import Path
 from typing import Any, Callable
 
-from PySide6.QtCore import Qt, QObject, Signal, QRunnable, QThreadPool
-from PySide6.QtGui import QAction, QFont
+from PySide6.QtCore import Qt, QObject, Signal, QRunnable, QThreadPool, QTimer
+from PySide6.QtGui import QAction, QFont, QPainter, QColor
 from PySide6.QtWidgets import (
     QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QSplitter, QTreeWidget,
     QTreeWidgetItem, QTabWidget, QTableWidget, QTableWidgetItem, QHeaderView,
@@ -115,10 +117,79 @@ class FindDialog(QDialog):
     def values(self): return self.mode.currentText(), self.query.text().strip(), self.headers.isChecked()
 
 
+class LifeGrid(QWidget):
+    """64x64 Conway's Game of Life Easter egg."""
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setFixedSize(512, 512)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.cells = [[1 if random.random() < 0.24 else 0 for _ in range(64)] for _ in range(64)]
+        self.timer = QTimer(self)
+        self.timer.timeout.connect(self.step)
+        self.timer.start(110)
+
+    def step(self):
+        old = self.cells
+        new = [[0] * 64 for _ in range(64)]
+        for y in range(64):
+            for x in range(64):
+                n = sum(old[(y+dy) % 64][(x+dx) % 64] for dy in (-1,0,1) for dx in (-1,0,1) if dx or dy)
+                new[y][x] = 1 if n == 3 or (old[y][x] and n == 2) else 0
+        self.cells = new
+        self.update()
+
+    def mousePressEvent(self, event):
+        x = min(63, max(0, int(event.position().x() / (self.width()/64))))
+        y = min(63, max(0, int(event.position().y() / (self.height()/64))))
+        self.cells[y][x] = 1 - self.cells[y][x]
+        self.update()
+
+    def paintEvent(self, event):
+        p = QPainter(self)
+        p.fillRect(self.rect(), QColor('#101820'))
+        cw, ch = self.width()/64, self.height()/64
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QColor('#62d6a5'))
+        for y, row in enumerate(self.cells):
+            for x, alive in enumerate(row):
+                if alive:
+                    p.drawRect(int(x*cw), int(y*ch), max(1,int(cw)-1), max(1,int(ch)-1))
+
+
+class AboutDialog(QDialog):
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle('About Broker Explorer')
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setFixedSize(590, 660)
+        layout = QVBoxLayout(self)
+        header = QHBoxLayout()
+        icon_slot = QLabel('64 × 64\nICON')
+        icon_slot.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        icon_slot.setFixedSize(64, 64)
+        icon_slot.setStyleSheet('border: 1px dashed #7b8794; color: #7b8794; font-size: 10px;')
+        header.addWidget(icon_slot, 0, Qt.AlignmentFlag.AlignTop)
+        info = QLabel('<b>Broker Explorer 0.1.1</b><br>Portable multi-broker administration client.<br><br>Apache Kafka · RabbitMQ · NATS JetStream · Redis Streams<br>Python + PySide6 · Community build')
+        info.setWordWrap(True)
+        header.addWidget(info, 1)
+        layout.addLayout(header)
+        layout.addWidget(QLabel('<b>Hidden feature: 64 × 64 cellular automaton</b><br>Random initial state · Conway Life. Click cells to toggle them.'))
+        self.life = LifeGrid(self)
+        layout.addWidget(self.life, 0, Qt.AlignmentFlag.AlignHCenter)
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok)
+        ok = buttons.button(QDialogButtonBox.StandardButton.Ok)
+        for child in self.findChildren(QWidget):
+            child.setCursor(Qt.CursorShape.PointingHandCursor)
+        ok.setCursor(Qt.CursorShape.ArrowCursor)
+        buttons.accepted.connect(self.accept)
+        layout.addWidget(buttons)
+
+
 class MainWindow(QMainWindow):
     def __init__(self, registry, plugin_dir: Path):
         super().__init__()
         self.registry = registry
+        self.log = logging.getLogger("broker_explorer.gui")
         self.store = ConfigStore()
         self.profiles = self.store.load_connections()
         self.preferences = self.store.load_preferences()
@@ -267,12 +338,20 @@ class MainWindow(QMainWindow):
 
     def run_async(self, fn, on_success, on_error=None, label="Working…"):
         self.statusBar().showMessage(label)
+        self.log.info("Background operation started: %s", label)
         worker = FunctionWorker(fn)
-        worker.signals.finished.connect(on_success)
-        worker.signals.failed.connect(on_error or self._show_worker_error)
+        def completed(result):
+            self.log.info("Background operation completed: %s", label)
+            on_success(result)
+        def failed(message):
+            self.log.error("Background operation failed: %s; details=%s", label, message)
+            (on_error or self._show_worker_error)(message)
+        worker.signals.finished.connect(completed)
+        worker.signals.failed.connect(failed)
         self.thread_pool.start(worker)
 
     def _show_worker_error(self, message):
+        self.log.error("Background operation failed: %s", message, exc_info=False)
         self.statusBar().showMessage("Operation failed", 5000)
         QMessageBox.critical(self, "Operation failed", message.split("\n\nTraceback")[0])
 
@@ -288,7 +367,17 @@ class MainWindow(QMainWindow):
                     if not resources: continue
                     group_item = QTreeWidgetItem([group]); group_item.setData(0, ROLE_DATA, ("group", profile.id, group, "")); root.addChild(group_item)
                     for resource in resources:
-                        item = QTreeWidgetItem([resource.name]); item.setData(0, ROLE_DATA, ("resource", profile.id, resource.kind, resource.name))
+                        display_name = resource.name
+                        if resource.kind == "topic":
+                            d = resource.details
+                            bits = []
+                            if "partition_count" in d: bits.append(f"P:{d['partition_count']}")
+                            if "out_of_sync_replicas" in d: bits.append(f"OS:{d['out_of_sync_replicas']}")
+                            if "replication_factor" in d: bits.append(f"RF:{d['replication_factor']}")
+                            if "message_count" in d: bits.append(f"M:{d['message_count']}")
+                            if d.get("size_human"): bits.append(f"S:{d['size_human']}")
+                            if bits: display_name = f"{resource.name}  {'/'.join(bits)}"
+                        item = QTreeWidgetItem([display_name]); item.setData(0, ROLE_DATA, ("resource", profile.id, resource.kind, resource.name))
                         item.setToolTip(0, json.dumps(resource.details, ensure_ascii=False, default=str))
                         group_item.addChild(item)
                         if resource.kind == "topic":
@@ -391,14 +480,20 @@ class MainWindow(QMainWindow):
         elif data[0] == "resource":
             self.current_kind, self.current_resource = data[2], data[3]
         secrets = self.store.get_secrets(profile.id); config = dict(profile.config); connector_type = profile.connector_type
+        self.log.info("Connect requested: profile_id=%s name=%s type=%s", profile.id, profile.name, connector_type)
         def task():
             connector = self.registry.get(connector_type)
+            self.log.debug("Testing broker connection: profile_id=%s type=%s", profile.id, connector_type)
             connector.test_connection(config, secrets)
+            self.log.info("Broker connection test succeeded: profile_id=%s type=%s", profile.id, connector_type)
             nodes = connector.list_resources(config, secrets)
+            counts = {k: len(v) for k, v in nodes.items()}
+            self.log.info("Metadata loaded: profile_id=%s groups=%s", profile.id, counts)
             return nodes
         self.run_async(task, lambda nodes: self._connected(profile.id, nodes), label=f"Connecting to {profile.name}…")
 
     def _connected(self, profile_id, nodes):
+        self.log.info("Connected profile metadata applied: profile_id=%s", profile_id)
         self.connected_nodes = nodes
         self.profile_nodes[profile_id] = nodes
         self.connected_profile_ids.add(profile_id)
@@ -899,7 +994,8 @@ class MainWindow(QMainWindow):
             QMessageBox.information(self, "Documentation", "See README.md and docs/ in the application folder.")
 
     def about(self):
-        QMessageBox.about(self, "About Broker Explorer", "<b>Broker Explorer 0.1.0</b><br>Portable multi-broker administration client.<br><br>Adapters: Apache Kafka, RabbitMQ, NATS JetStream, Redis Streams.<br>Python + PySide6. Community build.")
+        self.log.info("About dialog opened")
+        AboutDialog(self).exec()
 
     def _open_url(self, url):
         from PySide6.QtGui import QDesktopServices
@@ -908,5 +1004,6 @@ class MainWindow(QMainWindow):
 
     def closeEvent(self, event):
         try: self.store.save_connections(self.profiles)
-        except Exception: pass
+        except Exception: self.log.exception("Failed to save connection profiles during exit")
+        self.log.info("Application closing")
         event.accept()
