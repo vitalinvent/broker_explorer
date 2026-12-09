@@ -8,6 +8,6 @@
 @REM   app.py
 pyinstaller --onefile --noconsole --clean `
   --name="broker_explorer" `
-  --icon="assets\app.ico" `
+  --icon="assets/app.ico" `
   --version-file="version_info.txt" `
   app.py
