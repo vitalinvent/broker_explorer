@@ -17,12 +17,12 @@ VSVersionInfo(
           [
             StringStruct('CompanyName', 'Vi Tech'),
             StringStruct('FileDescription', 'Broker Explorer'),
-            StringStruct('FileVersion', '0.1.1'),
+            StringStruct('FileVersion', '0.1.3'),
             StringStruct('InternalName', 'Broker Explorer'),
             StringStruct('LegalCopyright', 'Copyright © 2026 Vi Tech (vitalinvent) . All rights reserved.'),
             StringStruct('OriginalFilename', 'broker_explorer.exe'),
             StringStruct('ProductName', 'Broker Explorer'),
-            StringStruct('ProductVersion', '0.1.1'),
+            StringStruct('ProductVersion', '0.1.3'),
             StringStruct('LegalTrademarks', ''),
             StringStruct('Comments', 'Portable multi-broker management application')
           ]
