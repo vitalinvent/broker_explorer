@@ -3,6 +3,7 @@ from __future__ import annotations
 import importlib.util
 import inspect
 import sys
+import logging
 from pathlib import Path
 from typing import Type
 from .base import BrokerConnector
@@ -10,6 +11,8 @@ from .connectors.kafka import KafkaConnector
 from .connectors.rabbitmq import RabbitMQConnector
 from .connectors.nats import NATSConnector
 from .connectors.redis_streams import RedisStreamsConnector
+
+_LOG = logging.getLogger("broker_explorer.registry")
 
 
 class ConnectorRegistry:
@@ -30,6 +33,7 @@ class ConnectorRegistry:
     def load_plugins(self, directory: Path) -> list[str]:
         loaded: list[str] = []
         directory.mkdir(parents=True, exist_ok=True)
+        _LOG.info("Scanning connector plugins: directory=%s", directory.resolve())
         for path in sorted(directory.glob("*.py")):
             if path.name.startswith("_"):
                 continue
@@ -44,8 +48,10 @@ class ConnectorRegistry:
                     if obj is not BrokerConnector and issubclass(obj, BrokerConnector):
                         self.register(obj)
                         loaded.append(obj.type_id)
-            except Exception as exc:
-                print(f"Plugin load failed ({path.name}): {exc}")
+                        _LOG.info("Loaded connector plugin: file=%s type_id=%s", path.name, obj.type_id)
+            except Exception:
+                _LOG.exception("Connector plugin load failed: file=%s", path.name)
+        _LOG.info("Connector plugin scan complete: loaded=%s", loaded)
         return loaded
 
     def get(self, type_id: str) -> BrokerConnector:

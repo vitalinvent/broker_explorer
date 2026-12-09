@@ -2,13 +2,13 @@
 
 Portable desktop client for **Apache Kafka**, **RabbitMQ**, **NATS JetStream** and **Redis Streams**. The interface follows the familiar Offset Explorer layout: menu bar, connection tree, resource properties, config/data/consumer tabs, message detail preview and import/export tools.
 
-> Build: 0.1.0 (initial functional foundation). This is an extensible client foundation, not a feature-for-feature replacement for Offset Explorer 4.x. Broker capabilities differ, and the adapter reports unsupported actions instead of pretending that all brokers behave like Kafka.
+> Build: 0.1.3 (expanded diagnostics, worker shutdown safety and CLI automation). This is an extensible client foundation, not a feature-for-feature replacement for Offset Explorer 4.x. Broker capabilities differ, and the adapter reports unsupported actions instead of pretending that all brokers behave like Kafka.
 
 ## Run
 
 ### Windows 10/11
 
-1. Install Python 3.11 or newer (64-bit).
+1. Install Python 3.12 (64-bit) or Python 3.13.1+; avoid Python 3.13.0 on Windows due to a fixed CPython shutdown bug.
 2. Extract the folder.
 3. Run `run_windows.bat`. It creates a local `.venv`, installs the requirements and starts the app.
 
@@ -26,7 +26,7 @@ The run scripts create a local virtual environment that is portable only within 
 - Windows: `build_portable_windows.bat`
 - Linux: `./build_portable_linux.sh`
 
-The output is in `dist/BrokerExplorer/`. Copy the whole folder, not only the executable. The `data/` directory is created beside the executable and stores profiles/preferences. Build on each target OS separately; a Windows binary cannot be built as a native Linux executable and vice versa.
+The output contains two one-file binaries: `dist/broker_explorer.exe` (GUI) and `dist/broker_explorer_cli.exe` (console), plus `portable.mode`, `plugins/` and `data/`. Copy these together. Build on each target OS separately; a Windows binary cannot be built as a native Linux executable and vice versa.
 
 ## Connections
 
@@ -89,8 +89,57 @@ Individual broker client libraries are only needed for their corresponding adapt
 
 This version uses a worker thread for network operations, but operations are currently one-shot rather than continuous tail subscriptions. Stop is therefore disabled. Local schema files are listed but not yet used to decode Avro/Protobuf payloads. Kafka ACLs/quotas and ksqlDB query execution are not implemented. Some SASL mechanisms (notably GSSAPI, OAuth bearer and AWS MSK IAM) require broker-specific authentication providers not bundled here. Kafka is an append-only log from the perspective of ordinary consumer APIs; selected individual records cannot be deleted through this app. RabbitMQ preview requeues retrieved messages. Redis `XDEL` and Kafka offset/config changes are destructive or operationally sensitive, so the app asks for confirmation before deletes/offset moves/config updates. Test changes against a non-production broker first.
 
-### 0.1.1 additions
-- 64×64 icon placeholder in About.
-- Conway's Game of Life Easter egg (random 64×64 board, click-to-toggle).
-- Detailed portable log at `logs/broker_explorer.log`, with redaction of common secret patterns and URL credentials.
-- Kafka topic tree metrics loaded once during topic metadata refresh: partitions, out-of-sync replicas, replication factor and an offset-span message-count estimate. Topic size is omitted when reliable size metadata is unavailable.
+### Historical 0.1.1 additions
+- Added the original About icon placeholder and first Conway Life implementation.
+- Kafka topic tree metrics: partitions, out-of-sync replicas, replication factor and offset-span message-count estimate. Topic size was omitted when reliable size metadata was unavailable.
+- The 0.1.1 log path was `logs/broker_explorer.log`; starting with 0.1.2 it is replaced by the opt-in root-level `broker_explorer_log.txt`.
+
+
+### 0.1.2 diagnostics and automation
+- File logging is explicitly enabled with `-logenable` / `--logenable`; it writes `broker_explorer_log.txt` to the application/executable directory (not a `logs/` subfolder).
+- Logs include startup/runtime details, safe connection profile parameters, broker connect stages, metadata operations, timing, worker exceptions, Qt warnings and Python crash diagnostics. Passwords, tokens, usernames, JAAS/additional properties and message bodies are not logged.
+- The GUI waits for its Python `ThreadPoolExecutor` workers during shutdown, rather than running broker I/O on Qt `QThreadPool` workers. Negative Qt exit statuses are normalized to `1` before `SystemExit` on Windows.
+- About now shows a hidden, 64×64-pixel Conway Life game in place of the icon placeholder only after clicking anywhere in About except OK. The timer does not run before activation.
+- Added `broker_explorer_cli.py` / `broker_explorer_cli.exe` for test, list, send and consume automation.
+
+## CLI automation
+
+Save a profile once in the GUI, then use its display name or UUID from the command line. In the portable folder: 
+
+```powershell
+# Test connection and write diagnostic log
+.\broker_explorer_cli.exe -logenable test --profile "Local Kafka"
+
+# List topics/streams/queues as JSON
+.\broker_explorer_cli.exe -logenable resources --profile "Local Kafka" --output resources.json
+
+# Publish a string value
+.\broker_explorer_cli.exe send --profile "Local Kafka" --topic orders --key 1001 --value "hello"
+
+# Publish JSON from a file, with headers
+.\broker_explorer_cli.exe send --profile "Local Kafka" --topic orders --key 1001 --value-file order.json --json --header source=cli --header env=test
+
+# Read the newest 100 messages to terminal and JSONL file
+.\broker_explorer_cli.exe consume --profile "Local Kafka" --topic orders --from newest --limit 100 --format jsonl --output orders.jsonl
+
+# Read from an explicit offset; append the output file
+.\broker_explorer_cli.exe consume --profile "Local Kafka" --topic orders --from offset --offset 500 --limit 200 --output orders.jsonl --append
+
+# Pipe stdin to the broker (the payload is not included in logs)
+type order.json | .\broker_explorer_cli.exe send --profile "Local Kafka" --topic orders --value - --json
+
+# List all saved profile names and IDs
+.\broker_explorer_cli.exe profiles
+```
+
+On Linux source runs, use `./run_cli_linux.sh` instead of the Windows batch file. CLI credentials are not accepted as command-line arguments. Supply secrets via environment variables, for example `BE_PASSWORD`, `BE_USERNAME`, `BE_TOKEN`, or a JSON object in `BE_SECRETS_JSON` (e.g. `{"username":"svc","password":"..."}`). The JSON object keys match the connector's secret keys. CLI reads the same `data/connections.json` file as the GUI.
+
+The commands `send/publish`, `consume/read`, `resources/list`, and `test` use the saved connection profile. `consume` is a bounded one-shot read, not an infinite tail/follow operation. `--from timestamp` expects the timestamp format accepted by the selected adapter; for Kafka it is Unix epoch milliseconds.
+
+
+### 0.1.3 reliability and diagnostics
+- Centralized safe operation logging now wraps every built-in adapter and third-party `BrokerConnector` plugin: sanitized configuration, secret-key names, operation parameters, duration, result counts and full exception tracebacks. Payload contents and credential values are excluded.
+- Added stderr mirroring and retained the Qt message callback so Python interpreter shutdown diagnostics, Qt warnings and native crash diagnostics have a better chance of reaching the opt-in log.
+- Moved connection-dialog test requests to its worker pool, wired the result/error signals explicitly, and disabled Save/Cancel until the test finishes.
+- Main-window workers use retained Qt signal objects and GUI-thread slots over Python `ThreadPoolExecutor` threads; closing waits for active operations instead of destroying worker state while requests are running. This also avoids the Qt `QThread` + debugger teardown path reported in a separate debugpy issue.
+- Plugin loading failures are now written to the same diagnostic log instead of being printed only to a console.

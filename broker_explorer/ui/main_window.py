@@ -7,10 +7,12 @@ import sys
 import traceback
 import logging
 import random
+import uuid
+from concurrent.futures import ThreadPoolExecutor, wait as wait_futures
 from pathlib import Path
 from typing import Any, Callable
 
-from PySide6.QtCore import Qt, QObject, Signal, QRunnable, QThreadPool, QTimer
+from PySide6.QtCore import Qt, QObject, Signal, Slot, QTimer, QEvent
 from PySide6.QtGui import QAction, QFont, QPainter, QColor
 from PySide6.QtWidgets import (
     QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QSplitter, QTreeWidget,
@@ -22,6 +24,7 @@ from PySide6.QtWidgets import (
 )
 from ..models import ConnectionProfile, Resource, MessageRecord
 from ..config_store import ConfigStore
+from ..logging_setup import safe_config, safe
 from .connection_dialog import ConnectionDialog
 
 
@@ -29,18 +32,28 @@ ROLE_DATA = int(Qt.ItemDataRole.UserRole)
 
 
 class WorkerSignals(QObject):
-    finished = Signal(object)
-    failed = Signal(str)
+    finished = Signal(str, object)  # worker id, result
+    failed = Signal(str, str)       # worker id, traceback text
 
 
-class FunctionWorker(QRunnable):
-    def __init__(self, fn: Callable):
-        super().__init__(); self.fn = fn; self.signals = WorkerSignals()
+class FunctionWorker:
+    def __init__(self, fn: Callable, label: str, worker_id: str, signals: WorkerSignals):
+        self.fn = fn
+        self.label = label
+        self.worker_id = worker_id
+        self.signals = signals
+        self.log = logging.getLogger("broker_explorer.worker")
 
     def run(self):
-        try: self.signals.finished.emit(self.fn())
-        except Exception as exc:
-            self.signals.failed.emit(f"{exc}\n\n{traceback.format_exc()}")
+        started = __import__("time").monotonic()
+        self.log.debug("Worker started: label=%s ident=%s", self.label, __import__("threading").get_ident())
+        try:
+            result = self.fn()
+            self.log.debug("Worker succeeded: label=%s elapsed=%.3fs", self.label, __import__("time").monotonic() - started)
+            self.signals.finished.emit(self.worker_id, result)
+        except BaseException as exc:
+            self.log.exception("Worker crashed: label=%s elapsed=%.3fs", self.label, __import__("time").monotonic() - started)
+            self.signals.failed.emit(self.worker_id, safe(f"{type(exc).__name__}: {exc}\n\nTraceback:\n{traceback.format_exc()}"))
 
 
 class AddMessageDialog(QDialog):
@@ -118,71 +131,106 @@ class FindDialog(QDialog):
 
 
 class LifeGrid(QWidget):
-    """64x64 Conway's Game of Life Easter egg."""
+    """Hidden 64x64 Conway's Game of Life Easter egg, activated on demand."""
+    GRID = 64
+
     def __init__(self, parent=None):
         super().__init__(parent)
-        self.setFixedSize(512, 512)
+        self.setFixedSize(64, 64)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.cells = [[1 if random.random() < 0.24 else 0 for _ in range(64)] for _ in range(64)]
+        self.cells = self._random_state()
         self.timer = QTimer(self)
+        self.timer.setInterval(110)
         self.timer.timeout.connect(self.step)
-        self.timer.start(110)
+        self._active = False
+
+    def _random_state(self):
+        return [[1 if random.random() < 0.24 else 0 for _ in range(self.GRID)] for _ in range(self.GRID)]
+
+    def activate(self):
+        if self._active:
+            return
+        self._active = True
+        self.cells = self._random_state()
+        self.show()
+        self.timer.start()
+        self.update()
 
     def step(self):
         old = self.cells
-        new = [[0] * 64 for _ in range(64)]
-        for y in range(64):
-            for x in range(64):
-                n = sum(old[(y+dy) % 64][(x+dx) % 64] for dy in (-1,0,1) for dx in (-1,0,1) if dx or dy)
-                new[y][x] = 1 if n == 3 or (old[y][x] and n == 2) else 0
+        new = [[0] * self.GRID for _ in range(self.GRID)]
+        for y in range(self.GRID):
+            for x in range(self.GRID):
+                neighbours = sum(
+                    old[(y + dy) % self.GRID][(x + dx) % self.GRID]
+                    for dy in (-1, 0, 1) for dx in (-1, 0, 1) if dx or dy
+                )
+                new[y][x] = 1 if neighbours == 3 or (old[y][x] and neighbours == 2) else 0
         self.cells = new
         self.update()
 
     def mousePressEvent(self, event):
-        x = min(63, max(0, int(event.position().x() / (self.width()/64))))
-        y = min(63, max(0, int(event.position().y() / (self.height()/64))))
+        x = min(63, max(0, int(event.position().x())))
+        y = min(63, max(0, int(event.position().y())))
         self.cells[y][x] = 1 - self.cells[y][x]
         self.update()
 
     def paintEvent(self, event):
-        p = QPainter(self)
-        p.fillRect(self.rect(), QColor('#101820'))
-        cw, ch = self.width()/64, self.height()/64
-        p.setPen(Qt.PenStyle.NoPen)
-        p.setBrush(QColor('#62d6a5'))
+        painter = QPainter(self)
+        painter.fillRect(self.rect(), QColor("#101820"))
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor("#62d6a5"))
         for y, row in enumerate(self.cells):
             for x, alive in enumerate(row):
                 if alive:
-                    p.drawRect(int(x*cw), int(y*ch), max(1,int(cw)-1), max(1,int(ch)-1))
+                    painter.drawPoint(x, y)
 
 
 class AboutDialog(QDialog):
     def __init__(self, parent=None):
         super().__init__(parent)
-        self.setWindowTitle('About Broker Explorer')
+        self.setWindowTitle("About Broker Explorer")
+        self.setFixedSize(590, 230)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.setFixedSize(590, 660)
+        self._revealed = False
         layout = QVBoxLayout(self)
         header = QHBoxLayout()
-        icon_slot = QLabel('64 × 64\nICON')
-        icon_slot.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        icon_slot.setFixedSize(64, 64)
-        icon_slot.setStyleSheet('border: 1px dashed #7b8794; color: #7b8794; font-size: 10px;')
-        header.addWidget(icon_slot, 0, Qt.AlignmentFlag.AlignTop)
-        info = QLabel('<b>Broker Explorer 0.1.1</b><br>Portable multi-broker administration client.<br><br>Apache Kafka · RabbitMQ · NATS JetStream · Redis Streams<br>Python + PySide6 · Community build')
+        self.icon_slot = QLabel("64 × 64\nICON")
+        self.icon_slot.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.icon_slot.setFixedSize(64, 64)
+        self.icon_slot.setStyleSheet("border: 1px dashed #7b8794; color: #7b8794; font-size: 9px;")
+        header.addWidget(self.icon_slot, 0, Qt.AlignmentFlag.AlignTop)
+        self.life = LifeGrid(self)
+        self.life.hide()
+        header.addWidget(self.life, 0, Qt.AlignmentFlag.AlignTop)
+        info = QLabel(
+            "<b>Broker Explorer 0.1.3</b><br>Portable multi-broker administration client.<br><br>"
+            "Apache Kafka · RabbitMQ · NATS JetStream · Redis Streams<br>Python + PySide6 · Community build"
+        )
         info.setWordWrap(True)
         header.addWidget(info, 1)
         layout.addLayout(header)
-        layout.addWidget(QLabel('<b>Hidden feature: 64 × 64 cellular automaton</b><br>Random initial state · Conway Life. Click cells to toggle them.'))
-        self.life = LifeGrid(self)
-        layout.addWidget(self.life, 0, Qt.AlignmentFlag.AlignHCenter)
+        layout.addStretch(1)
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok)
-        ok = buttons.button(QDialogButtonBox.StandardButton.Ok)
-        for child in self.findChildren(QWidget):
-            child.setCursor(Qt.CursorShape.PointingHandCursor)
-        ok.setCursor(Qt.CursorShape.ArrowCursor)
+        self.ok_button = buttons.button(QDialogButtonBox.StandardButton.Ok)
+        self.ok_button.setCursor(Qt.CursorShape.ArrowCursor)
         buttons.accepted.connect(self.accept)
         layout.addWidget(buttons)
+
+        # Watch the dialog and all child widgets: any click except OK reveals the game.
+        self.installEventFilter(self)
+        for child in self.findChildren(QWidget):
+            child.installEventFilter(self)
+            child.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.ok_button.setCursor(Qt.CursorShape.ArrowCursor)
+
+    def eventFilter(self, watched, event):
+        if event.type() == QEvent.Type.MouseButtonPress and watched is not self.ok_button:
+            if not self._revealed:
+                self._revealed = True
+                self.icon_slot.hide()
+                self.life.activate()
+        return super().eventFilter(watched, event)
 
 
 class MainWindow(QMainWindow):
@@ -194,7 +242,14 @@ class MainWindow(QMainWindow):
         self.profiles = self.store.load_connections()
         self.preferences = self.store.load_preferences()
         self.plugin_dir = plugin_dir
-        self.thread_pool = QThreadPool.globalInstance()
+        # Pure Python worker threads avoid Qt QThread teardown interactions in debuggers.
+        # QObject signals marshal completion callbacks back to this GUI-thread object.
+        self.executor = ThreadPoolExecutor(max_workers=4, thread_name_prefix="BrokerExplorer")
+        self._executor_shutdown = False
+        self._worker_callbacks: dict[str, tuple[Callable, Callable | None, str]] = {}
+        self._worker_signals: dict[str, WorkerSignals] = {}
+        self._worker_futures: dict[str, object] = {}
+        self._shutting_down = False
         self.current_profile_id: str | None = None
         self.current_kind: str | None = None
         self.current_resource: str | None = None
@@ -337,18 +392,58 @@ class MainWindow(QMainWindow):
         elif theme == "Light": self.setStyleSheet("")
 
     def run_async(self, fn, on_success, on_error=None, label="Working…"):
+        if self._shutting_down:
+            self.log.warning("Rejected background operation during shutdown: %s", label)
+            return
         self.statusBar().showMessage(label)
-        self.log.info("Background operation started: %s", label)
-        worker = FunctionWorker(fn)
-        def completed(result):
-            self.log.info("Background operation completed: %s", label)
+        # Keep not-yet-completed futures even after the UI callback arrives; the
+        # worker thread can still be returning from its final signal emission.
+        self._worker_futures = {key: future for key, future in self._worker_futures.items() if not future.done()}
+        self.log.info("Background operation queued: label=%s active=%s max=%s",
+                      label, sum(not f.done() for f in self._worker_futures.values()), 4)
+        worker_id = uuid.uuid4().hex
+        signals = WorkerSignals(self)
+        worker = FunctionWorker(fn, label, worker_id, signals)
+        self._worker_callbacks[worker_id] = (on_success, on_error, label)
+        self._worker_signals[worker_id] = signals
+        # The receiver is a QObject living on the GUI thread, so AutoConnection
+        # queues these emissions from the Python executor thread.
+        signals.finished.connect(self._worker_finished)
+        signals.failed.connect(self._worker_failed)
+        try:
+            self._worker_futures[worker_id] = self.executor.submit(worker.run)
+        except Exception:
+            self._worker_callbacks.pop(worker_id, None)
+            self._worker_signals.pop(worker_id, None)
+            self.log.exception("Could not submit worker to Python executor: label=%s", label)
+            self._show_worker_error("Could not start background operation. See broker_explorer_log.txt when logging is enabled.")
+
+    @Slot(str, object)
+    def _worker_finished(self, worker_id, result):
+        callbacks = self._worker_callbacks.pop(worker_id, None)
+        self._worker_signals.pop(worker_id, None)
+        if callbacks is None:
+            self.log.warning("Result arrived for an unknown/expired worker id=%s", worker_id)
+            return
+        on_success, _on_error, label = callbacks
+        self.log.info("Background operation completed: %s", label)
+        try:
             on_success(result)
-        def failed(message):
-            self.log.error("Background operation failed: %s; details=%s", label, message)
+        except Exception:
+            self.log.exception("Background success callback failed: %s", label)
+            self._show_worker_error("Result handling failed. See broker_explorer_log.txt when logging is enabled.")
+
+    @Slot(str, str)
+    def _worker_failed(self, worker_id, message):
+        callbacks = self._worker_callbacks.pop(worker_id, None)
+        self._worker_signals.pop(worker_id, None)
+        label = callbacks[2] if callbacks else "unknown operation"
+        on_error = callbacks[1] if callbacks else None
+        self.log.error("Background operation failed: %s; traceback follows\n%s", label, message)
+        try:
             (on_error or self._show_worker_error)(message)
-        worker.signals.finished.connect(completed)
-        worker.signals.failed.connect(failed)
-        self.thread_pool.start(worker)
+        except Exception:
+            self.log.exception("Background error callback failed: %s", label)
 
     def _show_worker_error(self, message):
         self.log.error("Background operation failed: %s", message, exc_info=False)
@@ -480,15 +575,35 @@ class MainWindow(QMainWindow):
         elif data[0] == "resource":
             self.current_kind, self.current_resource = data[2], data[3]
         secrets = self.store.get_secrets(profile.id); config = dict(profile.config); connector_type = profile.connector_type
-        self.log.info("Connect requested: profile_id=%s name=%s type=%s", profile.id, profile.name, connector_type)
+        self.log.info("Connect requested: profile_id=%s name=%s type=%s config=%s secret_keys=%s",
+                      profile.id, profile.name, connector_type, safe_config(config), sorted(secrets.keys()))
         def task():
+            started = __import__("time").monotonic()
+            self.log.debug("Connector instance creation: type=%s profile_id=%s", connector_type, profile.id)
             connector = self.registry.get(connector_type)
-            self.log.debug("Testing broker connection: profile_id=%s type=%s", profile.id, connector_type)
-            connector.test_connection(config, secrets)
-            self.log.info("Broker connection test succeeded: profile_id=%s type=%s", profile.id, connector_type)
-            nodes = connector.list_resources(config, secrets)
+            self.log.debug("Testing broker connection: profile_id=%s type=%s config=%s",
+                           profile.id, connector_type, safe_config(config))
+            test_started = __import__("time").monotonic()
+            try:
+                test_result = connector.test_connection(config, secrets)
+                self.log.info("Broker connection test succeeded: profile_id=%s type=%s elapsed=%.3fs result=%s",
+                              profile.id, connector_type, __import__("time").monotonic() - test_started, safe(test_result))
+            except Exception:
+                self.log.exception("Broker connection test FAILED: profile_id=%s type=%s config=%s",
+                                   profile.id, connector_type, safe_config(config))
+                raise
+            metadata_started = __import__("time").monotonic()
+            self.log.debug("Loading broker metadata: profile_id=%s type=%s", profile.id, connector_type)
+            try:
+                nodes = connector.list_resources(config, secrets)
+            except Exception:
+                self.log.exception("Broker metadata loading FAILED: profile_id=%s type=%s", profile.id, connector_type)
+                raise
             counts = {k: len(v) for k, v in nodes.items()}
-            self.log.info("Metadata loaded: profile_id=%s groups=%s", profile.id, counts)
+            sample_names = {k: [r.name for r in v[:20]] for k, v in nodes.items() if v}
+            self.log.info("Metadata loaded: profile_id=%s groups=%s elapsed=%.3fs total_elapsed=%.3fs sample=%s",
+                          profile.id, counts, __import__("time").monotonic() - metadata_started,
+                          __import__("time").monotonic() - started, sample_names)
             return nodes
         self.run_async(task, lambda nodes: self._connected(profile.id, nodes), label=f"Connecting to {profile.name}…")
 
@@ -532,6 +647,7 @@ class MainWindow(QMainWindow):
             self.workspace_title.setText(f"{Path(path).name}  [local schema]"); self.work_tabs.setCurrentIndex(0)
         elif data[0] == "resource":
             _, profile_id, kind, name = data
+            self.log.info("Tree resource selected: profile_id=%s kind=%s resource=%s", profile_id, kind, name)
             self.current_profile_id, self.current_kind, self.current_resource = profile_id, kind, name
             self.connected_nodes = self.profile_nodes.get(profile_id, {})
             self.workspace_title.setText(f"{name}  [{kind}]")
@@ -568,7 +684,16 @@ class MainWindow(QMainWindow):
         profile = self._profile(profile_id)
         if not profile: return
         connector = self.registry.get(profile.connector_type); config = dict(profile.config); secrets = self.store.get_secrets(profile_id)
-        def task(): return connector.get_resource_config(config, secrets, resource)
+        self.log.debug("Resource config request: profile_id=%s connector=%s kind=%s resource=%s config=%s",
+                       profile_id, profile.connector_type, kind, resource, safe_config(config))
+        def task():
+            try:
+                rows = connector.get_resource_config(config, secrets, resource)
+                self.log.debug("Resource config loaded: resource=%s rows=%d", resource, len(rows))
+                return rows
+            except Exception:
+                self.log.exception("Resource config request failed: resource=%s", resource)
+                raise
         def done(rows):
             self.config_table.setRowCount(0)
             for key, value in rows:
@@ -585,10 +710,17 @@ class MainWindow(QMainWindow):
         profile = self._profile(profile_id)
         if not profile: return
         connector = self.registry.get(profile.connector_type); config = dict(profile.config); secrets = self.store.get_secrets(profile_id)
+        self.log.debug("Consumer details request: profile_id=%s connector=%s kind=%s group=%s config=%s",
+                       profile_id, profile.connector_type, kind, group, safe_config(config))
         def task():
-            rows = connector.list_consumer_details(config, secrets, group)
-            properties = connector.get_consumer_properties(config, secrets, group)
-            return rows, properties
+            try:
+                rows = connector.list_consumer_details(config, secrets, group)
+                properties = connector.get_consumer_properties(config, secrets, group)
+                self.log.info("Consumer details loaded: group=%s offset_rows=%d", group, len(rows))
+                return rows, properties
+            except Exception:
+                self.log.exception("Consumer details loading failed: group=%s", group)
+                raise
         def done(result):
             rows, properties = result
             self._show_properties({"Connection": profile.name, **properties})
@@ -626,8 +758,18 @@ class MainWindow(QMainWindow):
         try: offset = int(offset_text) if offset_text else None
         except ValueError: QMessageBox.warning(self, "Offset", "Offset / timestamp must be an integer."); return
         config = dict(profile.config); profile_id = profile.id; kind = self.current_kind
+        limit = self.limit_spin.value()
+        self.log.info("Retrieve requested: profile_id=%s connector=%s kind=%s resource=%s position=%s offset=%s limit=%s config=%s",
+                      profile_id, profile.connector_type, kind, resource, position, offset, limit, safe_config(config))
         def task():
-            return connector.retrieve_messages(config, secrets, resource, position, offset, self.limit_spin.value())
+            try:
+                records = connector.retrieve_messages(config, secrets, resource, position, offset, limit)
+                self.log.info("Retrieve succeeded: profile_id=%s resource=%s records=%d", profile_id, resource, len(records))
+                return records
+            except Exception:
+                self.log.exception("Retrieve FAILED: profile_id=%s connector=%s resource=%s position=%s offset=%s limit=%s",
+                                   profile_id, profile.connector_type, resource, position, offset, limit)
+                raise
         self.retrieve_btn.setEnabled(False)
         def done(records):
             self.retrieve_btn.setEnabled(True); self.current_records = records; self._display_records(records)
@@ -709,7 +851,19 @@ class MainWindow(QMainWindow):
         except Exception as exc: QMessageBox.warning(self, "Message format", str(exc)); return
         config = dict(profile.config)
         publish_resource = f"exchange::{resource}" if profile.connector_type == "rabbitmq" and self.current_kind == "exchange" else resource
-        def task(): return connector.publish_message(config, secrets, publish_resource, values["key"], values["value"], values["headers"], values["partition"])
+        value = values["value"]
+        self.log.info("Publish requested: profile_id=%s connector=%s resource=%s key_present=%s value_type=%s value_size=%s header_names=%s partition=%s config=%s",
+                      profile.id, profile.connector_type, publish_resource, values["key"] is not None,
+                      type(value).__name__, len(value) if hasattr(value, "__len__") else None,
+                      sorted(values["headers"].keys()), values["partition"], safe_config(config))
+        def task():
+            try:
+                result = connector.publish_message(config, secrets, publish_resource, values["key"], value, values["headers"], values["partition"])
+                self.log.info("Publish succeeded: profile_id=%s resource=%s result=%s", profile.id, publish_resource, safe(result))
+                return result
+            except Exception:
+                self.log.exception("Publish FAILED: profile_id=%s connector=%s resource=%s", profile.id, profile.connector_type, publish_resource)
+                raise
         self.run_async(task, lambda result: self.statusBar().showMessage(result, 8000), label="Publishing message…")
 
     def delete_selected_messages(self):
@@ -723,6 +877,9 @@ class MainWindow(QMainWindow):
             if idx is not None and idx < len(self.current_records): selected.append(self.current_records[idx])
         if QMessageBox.question(self, "Delete messages", f"Delete {len(selected)} selected message(s)?") != QMessageBox.StandardButton.Yes: return
         config = dict(profile.config)
+        self.log.warning("Delete requested: profile_id=%s connector=%s resource=%s record_count=%d positions=%s",
+                         profile.id, profile.connector_type, resource, len(selected),
+                         [(r.partition, r.position) for r in selected])
         self.run_async(lambda: connector.delete_messages(config, secrets, resource, selected),
                        lambda result: (self.statusBar().showMessage(result, 5000), self.retrieve_messages()), label="Deleting messages…")
 
@@ -1003,7 +1160,28 @@ class MainWindow(QMainWindow):
         QDesktopServices.openUrl(QUrl(url))
 
     def closeEvent(self, event):
-        try: self.store.save_connections(self.profiles)
-        except Exception: self.log.exception("Failed to save connection profiles during exit")
-        self.log.info("Application closing")
+        self._shutting_down = True
+        try:
+            self.store.save_connections(self.profiles)
+        except Exception:
+            self.log.exception("Failed to save connection profiles during exit")
+        futures = list(self._worker_futures.values())
+        active = sum(not future.done() for future in futures)
+        self.log.info("Application closing; waiting for Python worker threads: active=%s retained=%s",
+                      active, len(self._worker_callbacks))
+        try:
+            _done, pending = wait_futures(futures, timeout=20) if futures else (set(), set())
+            self.log.info("Python worker shutdown pending=%s", len(pending))
+            if pending:
+                self.log.critical("Broker operations still active during close; refusing to destroy the executor")
+                self._shutting_down = False
+                QMessageBox.warning(self, "Background operation", "A broker operation is still running. Wait for it to finish, then close the application.")
+                event.ignore()
+                return
+            self.executor.shutdown(wait=True, cancel_futures=False)
+            self._executor_shutdown = True
+            QApplication.processEvents()
+        except Exception:
+            self.log.exception("Failed while waiting for Python worker threads")
+        self.log.info("Application closing complete")
         event.accept()

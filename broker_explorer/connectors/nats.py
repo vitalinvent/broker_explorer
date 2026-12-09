@@ -2,8 +2,11 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 from ..base import BrokerConnector
 from ..models import Resource, MessageRecord
+
+_LOG = logging.getLogger("broker_explorer.connector.nats")
 
 
 class NATSConnector(BrokerConnector):
@@ -82,6 +85,7 @@ class NATSConnector(BrokerConnector):
                 try:
                     infos = await js.streams_info()
                 except Exception:
+                    _LOG.exception("Could not enumerate NATS JetStream streams")
                     infos = []
                 for info in infos:
                     name = info.config.name
@@ -91,7 +95,7 @@ class NATSConnector(BrokerConnector):
                         for c in consumers:
                             out["Consumers"].append(Resource(f"{name} / {c.name}", "nats_consumer", {"stream": name, "consumer": c.name, "ack_policy": str(c.config.ack_policy)}))
                     except Exception:
-                        pass
+                        _LOG.exception("Could not enumerate NATS consumers: stream=%s", name)
                     for subject in (info.config.subjects or []):
                         out["Subjects"].append(Resource(subject, "subject", {"stream": name}))
                 out["Servers"].append(Resource(", ".join(nc.connected_servers), "server"))
@@ -155,7 +159,7 @@ class NATSConnector(BrokerConnector):
                     subjects = stream_info.config.subjects or []
                     if subjects: subject = subjects[0]
                 except Exception:
-                    pass  # resource is already a subject, not a stream name
+                    _LOG.debug("NATS resource %s was not a stream name; treating it as a subject", resource, exc_info=True)
                 payload = value if isinstance(value, bytes) else (json.dumps(value, ensure_ascii=False).encode() if isinstance(value, (dict, list)) else str(value).encode())
                 ack = await js.publish(subject, payload, headers={str(k): str(v) for k, v in (headers or {}).items()} or None)
                 return f"Published to {subject}; stream sequence={ack.seq}."

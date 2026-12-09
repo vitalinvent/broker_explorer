@@ -1,9 +1,12 @@
 from __future__ import annotations
 
 import json
+import logging
 from datetime import datetime
 from ..base import BrokerConnector
 from ..models import Resource, MessageRecord
+
+_LOG = logging.getLogger("broker_explorer.connector.redis_streams")
 
 
 class RedisStreamsConnector(BrokerConnector):
@@ -76,8 +79,11 @@ class RedisStreamsConnector(BrokerConnector):
                             for group in groups:
                                 out["Consumer Groups"].append(Resource(f"{name} / {self._text(group.get(b'name', b''))}", "redis_group",
                                     {"stream": name, "group": self._text(group.get(b'name', b'')), "consumers": group.get(b'consumers', 0), "pending": group.get(b'pending', 0)}))
-                        except Exception: pass
-                except Exception: continue
+                        except Exception:
+                            _LOG.exception("Could not enumerate Redis Stream consumer groups: stream=%s", name)
+                except Exception:
+                    _LOG.exception("Could not inspect Redis key while listing stream resources: key=%s", self._text(key))
+                    continue
             return out
         finally: client.close()
 

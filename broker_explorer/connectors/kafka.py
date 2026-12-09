@@ -1,9 +1,13 @@
 from __future__ import annotations
 
 import json
+import logging
 from typing import Any
 from ..base import BrokerConnector
 from ..models import Resource, MessageRecord
+
+
+_LOG = logging.getLogger("broker_explorer.connector.kafka")
 
 
 def _decode(value: Any) -> Any:
@@ -99,8 +103,12 @@ class KafkaConnector(BrokerConnector):
             from kafka import KafkaConsumer
         except ImportError as exc:
             raise RuntimeError("Kafka adapter dependency missing. Install: pip install kafka-python") from exc
-        consumer = KafkaConsumer(**self._client_options(config, secrets))
+        opts = self._client_options(config, secrets)
+        _LOG.debug("Creating Kafka metadata consumer: bootstrap_servers=%s client_id=%s security_protocol=%s timeout_ms=%s",
+                   opts.get("bootstrap_servers"), opts.get("client_id"), opts.get("security_protocol"), opts.get("request_timeout_ms"))
+        consumer = KafkaConsumer(**opts)
         try:
+            _LOG.debug("Requesting Kafka topic metadata")
             topics = sorted(consumer.topics())
             return f"Connected to Kafka; metadata available, {len(topics)} topic(s)."
         finally:
@@ -128,7 +136,7 @@ class KafkaConnector(BrokerConnector):
                         if replicas: replication_factors.append(len(replicas))
                         out_of_sync += max(0, len(replicas) - len(isr))
                     except Exception:
-                        pass
+                        _LOG.exception("Could not read replica/ISR metadata: topic=%s partition=%s", topic, tp.partition)
                 details = {"partitions": parts, "partition_count": len(parts), "out_of_sync_replicas": out_of_sync}
                 if replication_factors: details["replication_factor"] = max(replication_factors)
                 # Approximate retained record count from broker offsets. This is metadata-only
@@ -139,7 +147,8 @@ class KafkaConnector(BrokerConnector):
                         ending = consumer.end_offsets(topic_partitions)
                         details["message_count"] = sum(max(0, ending.get(tp, 0) - beginning.get(tp, 0)) for tp in topic_partitions)
                 except Exception:
-                    pass
+                    _LOG.exception("Could not calculate retained message count: topic=%s", topic)
+                _LOG.debug("Kafka topic metadata: topic=%s details=%s", topic, details)
                 out["Topics"].append(Resource(topic, "topic", details))
             try:
                 cluster = consumer._client.cluster
@@ -152,7 +161,7 @@ class KafkaConnector(BrokerConnector):
                                "controller": node_id == controller}
                     out["Brokers"].append(Resource(f"Broker {node_id}", "broker", details))
             except Exception:
-                pass
+                _LOG.exception("Could not enumerate Kafka brokers/controller metadata")
         finally:
             consumer.close()
         try:
@@ -168,7 +177,7 @@ class KafkaConnector(BrokerConnector):
             finally:
                 admin.close()
         except Exception:
-            pass
+            _LOG.exception("Could not enumerate Kafka consumer groups")
         try:
             import requests
             from urllib.parse import quote
@@ -184,7 +193,8 @@ class KafkaConnector(BrokerConnector):
                     try:
                         vr = requests.get(f"{registry_url}/subjects/{quote(subject, safe='')}/versions", auth=auth, timeout=int(config.get("timeout", 10)))
                         vr.raise_for_status(); versions = vr.json()
-                    except Exception: pass
+                    except Exception:
+                        _LOG.exception("Could not load Schema Registry versions: subject=%s", subject)
                     out["Schema Registry"].append(Resource(str(subject), "schema_subject", {"versions": versions, "url": registry_url}))
             connect_url = str(config.get("kafka_connect_url", "")).rstrip("/")
             if connect_url:
@@ -203,6 +213,7 @@ class KafkaConnector(BrokerConnector):
                         out["Kafka Connect"].append(Resource(str(connector_name), "connect_connector"))
         except Exception as exc:
             # Broker metadata remains accessible if optional REST endpoints are down.
+            _LOG.warning("Optional Kafka REST metadata lookup failed: %s", exc, exc_info=True)
             if config.get("schema_registry_url"):
                 out["Schema Registry"].append(Resource("REST endpoint unavailable", "info", {"error": str(exc)}))
             if config.get("kafka_connect_url"):
@@ -220,6 +231,8 @@ class KafkaConnector(BrokerConnector):
         if "::" in resource:
             topic, part = resource.rsplit("::", 1)
             if part.isdigit(): only_partition = int(part)
+        _LOG.debug("Creating Kafka message reader: topic=%s partition=%s position=%s offset=%s limit=%s",
+                   topic, only_partition, position, offset, limit)
         consumer = KafkaConsumer(**self._client_options(config, secrets), enable_auto_commit=False,
                                  consumer_timeout_ms=max(1000, int(config.get("timeout", 10)) * 1000))
         records = []
@@ -261,6 +274,7 @@ class KafkaConnector(BrokerConnector):
                             raw={"topic": m.topic, "offset": m.offset, "partition": m.partition}))
                         remaining -= 1
                         if remaining <= 0: break
+            _LOG.debug("Kafka read completed: topic=%s records=%d", topic, len(records))
             return records
         finally:
             consumer.close()
@@ -302,7 +316,7 @@ class KafkaConnector(BrokerConnector):
                 for _desc in descriptions:
                     pass
             except Exception:
-                pass
+                _LOG.exception("Could not describe Kafka consumer group: group=%s", group)
             try:
                 offsets = admin.list_consumer_group_offsets(group)
                 from kafka import KafkaConsumer
@@ -321,7 +335,7 @@ class KafkaConnector(BrokerConnector):
                 finally:
                     consumer.close()
             except Exception:
-                pass
+                _LOG.exception("Could not load Kafka consumer group offsets: group=%s", group)
             return result
         finally:
             admin.close()
