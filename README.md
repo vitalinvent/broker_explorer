@@ -1,145 +1,306 @@
 # Broker Explorer
 
-Portable desktop client for **Apache Kafka**, **RabbitMQ**, **NATS JetStream** and **Redis Streams**. The interface follows the familiar Offset Explorer layout: menu bar, connection tree, resource properties, config/data/consumer tabs, message detail preview and import/export tools.
+**A portable Python GUI and CLI for Apache Kafka, RabbitMQ, NATS JetStream, and Redis Streams.**
 
-> Build: 0.1.3 (expanded diagnostics, worker shutdown safety and CLI automation). This is an extensible client foundation, not a feature-for-feature replacement for Offset Explorer 4.x. Broker capabilities differ, and the adapter reports unsupported actions instead of pretending that all brokers behave like Kafka.
+Broker Explorer is a multi-broker message browser and administration client for developers who work with event-driven systems, message queues, and streaming platforms. It brings several broker types into one desktop workspace: save connection profiles, browse broker resources, inspect and publish messages, review consumer information, and automate common tasks from a command line.
 
-## Run
+The desktop interface is built with **PySide6** and follows the familiar connection-tree and tabbed-workspace approach used by Kafka browser tools. A connector-based architecture keeps broker-specific behavior separate and makes it possible to add new transports without rewriting the main application.
 
-### Windows 10/11
+> **Project status:** early development (0.1.3). Broker capabilities differ, and not every operation is available on every transport. See [Supported Brokers](#supported-brokers) and [Current Limitations](#current-limitations) before using it in production.
 
-1. Install Python 3.12 (64-bit) or Python 3.13.1+; avoid Python 3.13.0 on Windows due to a fixed CPython shutdown bug.
-2. Extract the folder.
-3. Run `run_windows.bat`. It creates a local `.venv`, installs the requirements and starts the app.
+## Key Features
+
+- **One desktop client for four brokers** — connect to Apache Kafka, RabbitMQ, NATS JetStream, and Redis Streams from a single application.
+- **Connection profiles** — create named profiles, edit broker settings, test connections, and import or export non-secret configuration.
+- **Broker resource browser** — explore Kafka brokers, topics and partitions; RabbitMQ queues and exchanges; NATS streams, subjects and consumers; and Redis streams and consumer groups.
+- **Message viewer and producer** — read messages, inspect keys, values, timestamps and headers, and publish new records using broker-specific adapters.
+- **Kafka topic metadata** — display partition count, out-of-sync replica count, replication factor, and an offset-based estimate of retained messages in the topic tree.
+- **Search and filtering** — search the currently retrieved message set by text, regular expression (RegEx), or JSONPath; filter visible rows in the data table.
+- **Message import and export** — work with JSON, JSONL and CSV files; export retrieved records or publish records from a file.
+- **Consumer information and offsets** — inspect available consumer-group or stream-group details and update offsets where the broker adapter supports it.
+- **Command-line automation** — test connections, list resources, publish messages, and read bounded batches to the terminal or an output file.
+- **Extensible connector plugins** — add another broker by implementing the `BrokerConnector` interface and placing a Python module in `plugins/`.
+- **Portable configuration and diagnostics** — keep application data beside the executable and optionally write detailed, redacted diagnostics to `broker_explorer_log.txt`.
+
+## Supported Brokers
+
+| Broker | Browse resources | Read messages | Publish | Additional support |
+|---|---|---|---|---|
+| **Apache Kafka** | Brokers, topics, partitions, consumer groups | Yes | Yes | Topic configuration, consumer offsets where supported, Schema Registry subject listing, Kafka Connect connector listing, basic topic metadata metrics |
+| **RabbitMQ** | Queues and exchanges through the Management HTTP API | Queue preview | Yes | AMQP connection, queue/exchange discovery when the Management plugin is enabled |
+| **NATS JetStream** | Streams, subjects and consumers | Stream preview | Yes | JetStream metadata and consumer information |
+| **Redis Streams** | Stream keys and consumer groups | Yes | Yes | Stream metadata, `XDEL` for selected entries, consumer-group cursor update |
+
+Broker APIs do not share identical semantics. For example, Kafka is an append-only log and does not support deleting an arbitrary individual record through the normal consumer API. RabbitMQ message preview uses `basic_get` and requeues the message after inspection. Redis Streams supports deleting selected entries with `XDEL`.
+
+## Tech Stack
+
+- **Language:** Python 3.12 recommended; Python 3.11+ supported. On Windows, use Python 3.13.1 or later if using the Python 3.13 series.
+- **Desktop UI:** PySide6 / Qt
+- **Kafka client:** `kafka-python`
+- **RabbitMQ client:** `pika`
+- **NATS client:** `nats-py` (2.x)
+- **Redis client:** `redis-py`
+- **HTTP / integrations:** `requests`
+- **Message search:** `jsonpath-ng`
+- **Portable packaging:** PyInstaller
+- **Architecture:** broker adapter interface, JSON connection profiles, Python worker threads, optional file logging
+
+## Installation
+
+### Requirements
+
+- Windows 10/11 or a Linux desktop environment
+- Python 3.12 recommended (64-bit on Windows)
+- Network access to PyPI for the first dependency installation
+- Network access to the broker or brokers you want to connect to
+
+For Windows, avoid CPython 3.13.0: use Python 3.12 or Python 3.13.1+.
+
+### Windows
+
+1. Clone or download this repository.
+2. Install Python 3.12 (64-bit) and ensure the Python Launcher (`py`) is available.
+3. Run the application launcher:
+
+```bat
+run_windows.bat
+```
+
+To enable verbose diagnostics:
+
+```bat
+run_windows.bat -logenable
+```
+
+The launcher creates a local `.venv`, installs `requirements.txt`, and starts the desktop application.
 
 ### Linux
 
-1. Install Python 3.11+, `python3-venv`, and the Qt platform libraries required by PySide6.
-2. Run `./run_linux.sh`. It creates `.venv` beside the application and starts the app.
+Install Python 3, `python3-venv`, and the Qt platform libraries required by PySide6. Then run:
 
-The first run needs internet access to install the Python packages. After installation, the application and broker adapters work offline from the local environment, while the brokers themselves must of course be reachable.
-
-## Portable build (copy-and-run folder)
-
-The run scripts create a local virtual environment that is portable only within the same OS/architecture. To produce a self-contained folder for the target OS, run:
-
-- Windows: `build_portable_windows.bat`
-- Linux: `./build_portable_linux.sh`
-
-The output contains two one-file binaries: `dist/broker_explorer.exe` (GUI) and `dist/broker_explorer_cli.exe` (console), plus `portable.mode`, `plugins/` and `data/`. Copy these together. Build on each target OS separately; a Windows binary cannot be built as a native Linux executable and vice versa.
-
-## Connections
-
-Use **File → Add New Connection** (or `+` in the tree). Select a connection type, give it a display name and fill in its settings. Each type has Properties, Security and Advanced tabs; Kafka also has a SASL tab.
-
-Supported adapters:
-
-| Broker | Implemented operations | Notes |
-|---|---|---|
-| Apache Kafka | Metadata/topics/partitions, consumer group discovery and offsets, read messages, publish, topic config read/write, consumer offset update when the group is inactive, Schema Registry subject listing and Kafka Connect connector listing | Python client uses PEM certificates. Java JKS/JAAS fields are retained for migration/reference but are not consumed by kafka-python. ksqlDB is currently shown as a service reference; its query browser is not implemented. |
-| RabbitMQ | AMQP connection, Management API queue/exchange discovery, non-destructive queue peek, publish | Queue discovery requires the RabbitMQ Management plugin/API. `basic_get` requeues after preview; the message is not consumed. Exchange publishing uses the profile's default routing key. |
-| NATS JetStream | Stream/subject/consumer discovery, stream preview, publish | Stream preview uses an ephemeral pull subscription. Subject filtering currently chooses the first configured stream subject. |
-| Redis Streams | Stream key discovery, read entries, publish entries, delete selected entries, stream metadata and group discovery | Uses SCAN with a configurable key pattern and maximum key count. |
-
-### Credentials
-
-Passwords, Kafka SASL credentials, TLS client secrets and NATS tokens are **session-only**. They are intentionally not written to `connections.json` or exported. Re-enter them after restarting the application. This avoids silently placing plaintext secrets in a portable folder. Connection profiles and non-secret settings are stored in JSON.
-
-## Tree and workspace
-
-- Connection roots can be connected by double-click or the **Connect** toolbar action.
-- Kafka topics expand to partition nodes. Select a topic or partition and use **Data → Retrieve Messages**.
-- RabbitMQ queues can be browsed and exchanges can be selected as publishing targets.
-- NATS streams and subjects are listed separately.
-- Redis Streams are discovered by key pattern; stream groups appear in the Consumers group.
-- Kafka Schema Registry subjects and Kafka Connect connector names are listed when their REST endpoints are configured. Local schema files are listed from `data/local_schemas/`.
-- Message Data offers Oldest/Newest/Specific Offset/Timestamp selectors, a record limit, key/value/header preview, JSON pretty-print, save-to-file, filtering, find (Contains/RegEx/JSONPath), import/export, test-data generation and a basic partition/shard visualization.
-- The Config tab is populated where an adapter provides resource configuration. Kafka topic config changes are sent through the Kafka admin client. Other adapters report unsupported writes where applicable.
-
-## Extend with another connection type
-
-Drop a `.py` file into the `plugins/` directory. The file must define one or more classes derived from `broker_explorer.base.BrokerConnector`. The class must supply a unique `type_id`, `display_name`, `default_config()`, `settings_schema()` and implement `test_connection`, `list_resources`, `retrieve_messages`, and `publish_message`.
-
-A minimal example is in [`docs/example_connector.py`](docs/example_connector.py). Plugin files are loaded at application startup. Install any additional package required by your adapter into the same Python environment and add it to your local deployment requirements.
-
-## Data layout
-
-When `portable.mode` is present, all application data is stored in `./data/` beside the application:
-
-- `connections.json` — non-secret connection profiles
-- `preferences.json` — interface preferences (language selection is saved; translation is not included in this initial build)
-- `local_schemas/` — optional local `.avsc`, `.proto`, `.json` and `.txt` schema files (listed under Kafka connections)
-
-Remove `portable.mode` to use the normal per-user config directory instead.
-
-## Dependencies
-
-- Python 3.11+
-- PySide6
-- kafka-python
-- pika
-- nats-py
-- redis
-- requests
-- jsonpath-ng
-
-Individual broker client libraries are only needed for their corresponding adapter; PySide6 is required for the GUI.
-
-## Limitations / safety notes
-
-This version uses a worker thread for network operations, but operations are currently one-shot rather than continuous tail subscriptions. Stop is therefore disabled. Local schema files are listed but not yet used to decode Avro/Protobuf payloads. Kafka ACLs/quotas and ksqlDB query execution are not implemented. Some SASL mechanisms (notably GSSAPI, OAuth bearer and AWS MSK IAM) require broker-specific authentication providers not bundled here. Kafka is an append-only log from the perspective of ordinary consumer APIs; selected individual records cannot be deleted through this app. RabbitMQ preview requeues retrieved messages. Redis `XDEL` and Kafka offset/config changes are destructive or operationally sensitive, so the app asks for confirmation before deletes/offset moves/config updates. Test changes against a non-production broker first.
-
-### Historical 0.1.1 additions
-- Added the original About icon placeholder and first Conway Life implementation.
-- Kafka topic tree metrics: partitions, out-of-sync replicas, replication factor and offset-span message-count estimate. Topic size was omitted when reliable size metadata was unavailable.
-- The 0.1.1 log path was `logs/broker_explorer.log`; starting with 0.1.2 it is replaced by the opt-in root-level `broker_explorer_log.txt`.
-
-
-### 0.1.2 diagnostics and automation
-- File logging is explicitly enabled with `-logenable` / `--logenable`; it writes `broker_explorer_log.txt` to the application/executable directory (not a `logs/` subfolder).
-- Logs include startup/runtime details, safe connection profile parameters, broker connect stages, metadata operations, timing, worker exceptions, Qt warnings and Python crash diagnostics. Passwords, tokens, usernames, JAAS/additional properties and message bodies are not logged.
-- The GUI waits for its Python `ThreadPoolExecutor` workers during shutdown, rather than running broker I/O on Qt `QThreadPool` workers. Negative Qt exit statuses are normalized to `1` before `SystemExit` on Windows.
-- About now shows a hidden, 64×64-pixel Conway Life game in place of the icon placeholder only after clicking anywhere in About except OK. The timer does not run before activation.
-- Added `broker_explorer_cli.py` / `broker_explorer_cli.exe` for test, list, send and consume automation.
-
-## CLI automation
-
-Save a profile once in the GUI, then use its display name or UUID from the command line. In the portable folder: 
-
-```powershell
-# Test connection and write diagnostic log
-.\broker_explorer_cli.exe -logenable test --profile "Local Kafka"
-
-# List topics/streams/queues as JSON
-.\broker_explorer_cli.exe -logenable resources --profile "Local Kafka" --output resources.json
-
-# Publish a string value
-.\broker_explorer_cli.exe send --profile "Local Kafka" --topic orders --key 1001 --value "hello"
-
-# Publish JSON from a file, with headers
-.\broker_explorer_cli.exe send --profile "Local Kafka" --topic orders --key 1001 --value-file order.json --json --header source=cli --header env=test
-
-# Read the newest 100 messages to terminal and JSONL file
-.\broker_explorer_cli.exe consume --profile "Local Kafka" --topic orders --from newest --limit 100 --format jsonl --output orders.jsonl
-
-# Read from an explicit offset; append the output file
-.\broker_explorer_cli.exe consume --profile "Local Kafka" --topic orders --from offset --offset 500 --limit 200 --output orders.jsonl --append
-
-# Pipe stdin to the broker (the payload is not included in logs)
-type order.json | .\broker_explorer_cli.exe send --profile "Local Kafka" --topic orders --value - --json
-
-# List all saved profile names and IDs
-.\broker_explorer_cli.exe profiles
+```bash
+chmod +x run_linux.sh run_cli_linux.sh
+./run_linux.sh
 ```
 
-On Linux source runs, use `./run_cli_linux.sh` instead of the Windows batch file. CLI credentials are not accepted as command-line arguments. Supply secrets via environment variables, for example `BE_PASSWORD`, `BE_USERNAME`, `BE_TOKEN`, or a JSON object in `BE_SECRETS_JSON` (e.g. `{"username":"svc","password":"..."}`). The JSON object keys match the connector's secret keys. CLI reads the same `data/connections.json` file as the GUI.
+Enable diagnostics with:
 
-The commands `send/publish`, `consume/read`, `resources/list`, and `test` use the saved connection profile. `consume` is a bounded one-shot read, not an infinite tail/follow operation. `--from timestamp` expects the timestamp format accepted by the selected adapter; for Kafka it is Unix epoch milliseconds.
+```bash
+./run_linux.sh -logenable
+```
 
+### Install dependencies manually
 
-### 0.1.3 reliability and diagnostics
-- Centralized safe operation logging now wraps every built-in adapter and third-party `BrokerConnector` plugin: sanitized configuration, secret-key names, operation parameters, duration, result counts and full exception tracebacks. Payload contents and credential values are excluded.
-- Added stderr mirroring and retained the Qt message callback so Python interpreter shutdown diagnostics, Qt warnings and native crash diagnostics have a better chance of reaching the opt-in log.
-- Moved connection-dialog test requests to its worker pool, wired the result/error signals explicitly, and disabled Save/Cancel until the test finishes.
-- Main-window workers use retained Qt signal objects and GUI-thread slots over Python `ThreadPoolExecutor` threads; closing waits for active operations instead of destroying worker state while requests are running. This also avoids the Qt `QThread` + debugger teardown path reported in a separate debugpy issue.
-- Plugin loading failures are now written to the same diagnostic log instead of being printed only to a console.
+```bash
+python -m venv .venv
+
+# Windows PowerShell
+.venv\Scripts\Activate.ps1
+
+# Linux
+# source .venv/bin/activate
+
+python -m pip install --upgrade pip
+python -m pip install -r requirements.txt
+```
+
+## Usage
+
+### Desktop application
+
+1. Start Broker Explorer.
+2. Open **File → Add New Connection** or click the **+** button in the connection tree.
+3. Enter a connection name and choose a broker type.
+4. Configure the broker endpoint and security settings.
+5. Click **Test Connection**, then save the profile.
+6. Select the profile and click **Connect**.
+7. Select a topic, queue, stream or subject to inspect its metadata and available actions.
+
+The **Data** tab provides message retrieval, message publishing, filtering, search, import/export, and message details. The **Consumers / Offsets** tab shows consumer information exposed by the selected adapter.
+
+### Command-line interface
+
+Broker Explorer includes `broker_explorer_cli.py` for scripting and automation. The CLI uses the same saved connection profiles as the desktop application.
+
+List saved profiles:
+
+```bash
+python broker_explorer_cli.py profiles
+python broker_explorer_cli.py profiles --json
+```
+
+Test a broker connection:
+
+```bash
+python broker_explorer_cli.py -logenable test --profile "Local Kafka"
+```
+
+List topics, queues, streams and other resources:
+
+```bash
+python broker_explorer_cli.py resources --profile "Local Kafka" --output resources.json
+```
+
+Publish a string message:
+
+```bash
+python broker_explorer_cli.py send \
+  --profile "Local Kafka" \
+  --topic orders \
+  --key 1001 \
+  --value "order received"
+```
+
+Publish JSON from a file with message headers:
+
+```bash
+python broker_explorer_cli.py send \
+  --profile "Local Kafka" \
+  --topic orders \
+  --value-file order.json \
+  --json \
+  --header source=cli \
+  --header environment=development
+```
+
+Read the latest 100 messages to the terminal and a JSON Lines file:
+
+```bash
+python broker_explorer_cli.py consume \
+  --profile "Local Kafka" \
+  --topic orders \
+  --from newest \
+  --limit 100 \
+  --format jsonl \
+  --output orders.jsonl
+```
+
+Read from a specific offset and append the output:
+
+```bash
+python broker_explorer_cli.py consume \
+  --profile "Local Kafka" \
+  --topic orders \
+  --from offset \
+  --offset 500 \
+  --limit 200 \
+  --output orders.jsonl \
+  --append
+```
+
+Send a JSON payload through standard input:
+
+```bash
+cat order.json | python broker_explorer_cli.py send \
+  --profile "Local Kafka" \
+  --topic orders \
+  --value - \
+  --json
+```
+
+The CLI supports `test`, `resources` (`list`), `send` (`publish`), `consume` (`read`), and `profiles`. Run `python broker_explorer_cli.py --help` or append `--help` to a command for all options.
+
+#### CLI credentials
+
+Credentials are not accepted as command-line options and are not saved in exported connection profiles. Provide them through environment variables, for example:
+
+```powershell
+$env:BE_USERNAME = "service-user"
+$env:BE_PASSWORD = "your-password"
+python broker_explorer_cli.py test --profile "Local Kafka"
+```
+
+Or provide a JSON object of connector secret fields through `BE_SECRETS_JSON`:
+
+```powershell
+$env:BE_SECRETS_JSON = '{"username":"service-user","password":"your-password"}'
+```
+
+The keys in this JSON object must match the secret field names used by the selected connector. Avoid placing real credentials in shell history or scripts committed to source control.
+
+### Diagnostic logging
+
+Logging is opt-in. Start the GUI or CLI with `-logenable` / `--logenable`:
+
+```bash
+python app.py -logenable
+python broker_explorer_cli.py -logenable test --profile "Local Kafka"
+```
+
+The application writes `broker_explorer_log.txt` to the application directory (next to the executable or source entry point). It includes connection stages, sanitized configuration, operation timings, Python exceptions, Qt messages, and worker errors. Passwords, tokens, message bodies, keys and header values are deliberately excluded or redacted. Review the log before sharing it because it can still contain broker addresses, profile names, resource names and other operational metadata.
+
+## Portable Build
+
+PyInstaller build scripts create separate one-file GUI and CLI executables.
+
+**Windows:**
+
+```bat
+build_portable_windows.bat
+```
+
+**Linux:**
+
+```bash
+./build_portable_linux.sh
+```
+
+The build outputs are placed in `dist/`:
+
+- `broker_explorer.exe` / `broker_explorer` — desktop GUI
+- `broker_explorer_cli.exe` / `broker_explorer_cli` — command-line client
+- `portable.mode` — enables portable data storage
+- `plugins/` — connector plugin directory
+- `data/` — connection profiles and preferences (created as needed)
+
+Copy the executables and the accompanying `portable.mode`, `plugins/`, and `data/` items together. Build separately on each target operating system; a Windows executable is not a Linux executable.
+
+## Extending Broker Explorer
+
+Broker-specific operations are isolated behind `BrokerConnector` in `broker_explorer/base.py`. To add a connector:
+
+1. Create a Python module in `plugins/`.
+2. Implement a class derived from `BrokerConnector`.
+3. Give it a unique `type_id`, a `display_name`, `default_config()` and `settings_schema()`.
+4. Implement `test_connection()`, `list_resources()`, `retrieve_messages()` and `publish_message()`.
+5. Implement optional methods such as `get_resource_config()`, `update_resource_config()`, `delete_messages()`, `list_consumer_details()` and `move_consumer_offset()` when the broker supports them.
+6. Install the adapter's client library into the same Python environment.
+7. Restart Broker Explorer. The plugin loader discovers Python modules in `plugins/` at startup.
+
+See [`docs/example_connector.py`](docs/example_connector.py) for a minimal adapter example and [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) for the application structure.
+
+## Data and Security
+
+When `portable.mode` is present, application data is stored in `data/` beside the application:
+
+- `connections.json` — connection profile names and non-secret settings
+- `preferences.json` — UI preferences
+- `local_schemas/` — local schema files listed in the Kafka tree
+
+Passwords, tokens and other secret values are kept in memory for the current desktop session and are not written into connection JSON files or connection exports. The CLI reads credentials from environment variables. Protect the portable folder and diagnostic log as operational data; connection endpoints and resource names can still be sensitive in some environments.
+
+## Current Limitations
+
+Broker capabilities and semantics differ. This is an early development release, not a feature-complete replacement for dedicated broker administration products.
+
+- **No continuous tail/follow mode yet.** Message retrieval is a bounded, one-shot operation. The CLI `consume` command reads up to the requested limit and exits.
+- **Kafka record deletion is not supported.** Kafka's normal consumer API does not delete individual records.
+- **Kafka topic message count is an estimate.** It is calculated from beginning/end offsets and may not equal the exact number of retained physical records, especially with compaction or deleted segments.
+- **Kafka size metric is not displayed.** A reliable topic size requires broker-side metrics or additional APIs not currently integrated.
+- **Kafka ACLs/quotas and ksqlDB query execution are not implemented.** Kafka Connect connectors and Schema Registry subjects can be listed when their REST endpoints are configured; schema decoding is not implemented.
+- **Avro/Protobuf decoding is not yet available.** Local schema files can be listed, but they are not currently used to decode message payloads.
+- **Some Kafka SASL mechanisms need external providers.** GSSAPI, OAuth bearer and AWS MSK IAM require broker-specific authentication support not bundled with the base Python client configuration.
+- **RabbitMQ preview requeues messages.** It does not acknowledge and permanently consume messages.
+- **Offset and timestamp behavior is adapter-specific.** Not every broker has Kafka-like offsets, and some selectors may have different meanings or be unsupported by a given adapter.
+- **Some consumer offset operations require an inactive group** and suitable broker permissions.
+
+Use a test broker before running administrative or destructive operations against production systems.
+
+## License
+
+No license has been specified in this repository yet. Add a `LICENSE` file before publishing the project as open source. Until a license is selected and included, users should not assume that they have permission to reuse, modify, or redistribute the code. If you choose MIT, Apache-2.0, GPL-3.0 or another license, ensure the repository's `LICENSE` file matches that choice.
+
+## Contributing
+
+Bug reports, broker compatibility fixes, documentation improvements and new connector plugins are welcome. When reporting a connection issue, include the broker type, Python version, client-library version and a sanitized log excerpt. Never include passwords, tokens, private keys or production message payloads in an issue.
