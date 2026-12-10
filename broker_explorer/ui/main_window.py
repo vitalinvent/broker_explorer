@@ -205,7 +205,7 @@ class AboutDialog(QDialog):
         header.addWidget(self.life, 0, Qt.AlignmentFlag.AlignTop)
         info = QLabel(
             "<b>Broker Explorer 0.1.3</b><br>Portable multi-broker administration client.<br><br>"
-            "Apache Kafka · RabbitMQ · NATS JetStream · Redis Streams<br>Python + PySide6 · Copyright © 2026 Vi Tech (vitalinvent) . All rights reserved."
+            "Apache Kafka · RabbitMQ · NATS JetStream · Redis Streams<br>Python + PySide6 · Copyright © 2026 vitalinvent . All rights reserved."
         )
         info.setWordWrap(True)
         header.addWidget(info, 1)
